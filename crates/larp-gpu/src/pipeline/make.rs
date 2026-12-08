@@ -612,6 +612,7 @@ fn pipeline_wait_budget() -> Option<Duration> {
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
+                shared_deadline = pipeline_wait_deadline(),
                 "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
             );
         }
@@ -1091,11 +1092,16 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
-    let started = Instant::now();
+    until_made_during(p, super::budget::Wait::new(Instant::now(), left));
+}
+
+/// A shared grant keeps its original start even if this thread is
+/// preempted before taking `DONE` or wakes repeatedly without a pipeline.
+fn until_made_during(p: &Pending, window: super::budget::Wait) {
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
+        let rest = window.remaining(Instant::now());
         if rest.is_zero() {
             break;
         }
@@ -1506,12 +1512,37 @@ fn wait(p: &Pending, frame: u64) {
 
 /// Waits up to `budget` per title frame (shared across all threads) for a
 /// worker to finish `p`, never calling `make_here()` on the title thread.
+/// The optional deadline policy shares elapsed time, rather than an
+/// exclusive reservation of the sum of waits.
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
+    if pipeline_wait_deadline() {
+        static DEADLINE: Mutex<super::budget::FrameDeadline> = Mutex::new(super::budget::FrameDeadline::new());
+        let window = {
+            let mut deadline = DEADLINE.lock().unwrap_or_else(|e| e.into_inner());
+            deadline.request(frame, budget, Instant::now())
+        };
+        if let Some(window) = window {
+            #[cfg(feature = "diagnostics")]
+            let started = Instant::now();
+            until_made_during(p, window);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::PipelineWaitUs, started.elapsed().as_micros() as u64);
+        }
+        return;
+    }
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
         until_made(p, left);
     });
+}
+
+/// Opt-in alternative for the graphics worker waits selected by
+/// `LARP_PIPELINE_WAIT_MS`. Full waits and lasting/compute work keep their
+/// existing rules, including synchronous builds on the title's threads.
+fn pipeline_wait_deadline() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PIPELINE_WAIT_DEADLINE").is_ok_and(|value| value == "1"))
 }
 
 /// Where a pipeline stands with the makers.
@@ -1928,6 +1959,32 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_original_budget_reserves_then_refunds_the_allowance() {
+        let spent = &Mutex::new((u64::MAX, Duration::ZERO));
+        let budget = Duration::from_secs(10);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(move || {
+                run_with_frame_budget(spent, budget, 11, |left| {
+                    assert_eq!(left, budget);
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+            });
+            entered_rx.recv().unwrap();
+            let mut concurrent_admitted = false;
+            run_with_frame_budget(spent, budget, 11, |_| concurrent_admitted = true);
+            release_tx.send(()).unwrap();
+            first.join().unwrap();
+            assert!(!concurrent_admitted, "the original policy reserves the whole allowance");
+            let mut after_refund = false;
+            run_with_frame_budget(spent, budget, 11, |left| after_refund = !left.is_zero());
+            assert!(after_refund, "unused time is returned when the first wait finishes");
+        });
+    }
 
     #[test]
     fn parse_wait_budget_handles_opt_in_values() {
